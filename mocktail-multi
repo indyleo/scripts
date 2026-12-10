@@ -22,12 +22,11 @@ Layout (override the root with $MOCKTAIL_MULTI_HOME)
                                                     cache,state,meta.json,console.log}
 
 Python 3.8+, standard library only (the GUI additionally needs PyGObject + GTK 3).
-Run with no arguments to open the GUI, or the TUI when there is no display.
+Run with no arguments to open the GUI, or list the instances when there is no display.
 """
 from __future__ import annotations
 
 import argparse
-import curses
 import fcntl
 import hashlib
 import json
@@ -1012,340 +1011,6 @@ def cmd_graphics(args):
           " (applies the next time an instance starts)")
 
 
-# -------------------------------------------------------------------------- TUI
-
-class Job:
-    """Runs fn(progress) in a thread so the UI keeps redrawing."""
-
-    def __init__(self, label, fn):
-        self.label = label
-        self.done = 0
-        self.total = 0
-        self.error = None
-        self.result = ""
-        self.finished = False
-        threading.Thread(target=self._run, args=(fn,), daemon=True).start()
-
-    def _run(self, fn):
-        try:
-            self.result = fn(self.progress) or ""
-        except Error as e:
-            self.error = str(e)
-        except Exception as e:  # keep the TUI alive whatever happens
-            self.error = f"{type(e).__name__}: {e}"
-        finally:
-            self.finished = True
-
-    def progress(self, done, total):
-        self.done, self.total = done, total
-
-
-class UI:
-    def __init__(self):
-        self.sel = 0
-        self.job = None
-        self.flash = ""
-        self.flash_bad = False
-        self.flash_until = 0.0
-
-    def say(self, text, bad=False, secs=6):
-        self.flash, self.flash_bad, self.flash_until = text, bad, time.time() + secs
-
-
-def _put(scr, y, x, text, attr=0):
-    h, w = scr.getmaxyx()
-    if 0 <= y < h and 0 <= x < w - 1:
-        try:
-            scr.addnstr(y, x, text, w - x - 1, attr)
-        except curses.error:
-            pass
-
-
-def _prompt(scr, label, default=""):
-    h, w = scr.getmaxyx()
-    buf = list(default)
-    scr.timeout(-1)
-    try:
-        curses.curs_set(1)
-    except curses.error:
-        pass
-    try:
-        while True:
-            line = f" {label}: {''.join(buf)}"
-            scr.move(h - 2, 0)
-            scr.clrtoeol()
-            _put(scr, h - 2, 0, line, curses.A_BOLD)
-            scr.move(h - 2, min(len(line), w - 2))
-            scr.refresh()
-            ch = scr.get_wch()
-            if ch in ("\n", "\r") or ch == curses.KEY_ENTER:
-                return "".join(buf).strip()
-            if ch == "\x1b":
-                return None
-            if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                if buf:
-                    buf.pop()
-            elif isinstance(ch, str) and ch.isprintable():
-                buf.append(ch)
-    finally:
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
-
-
-def _confirm(scr, question) -> bool:
-    h, _w = scr.getmaxyx()
-    scr.timeout(-1)
-    scr.move(h - 2, 0)
-    scr.clrtoeol()
-    _put(scr, h - 2, 0, f" {question} [y/N] ", curses.A_BOLD)
-    scr.refresh()
-    return scr.getch() in (ord("y"), ord("Y"))
-
-
-def _view_log(scr, inst: Instance):
-    follow, top = True, 0
-    while True:
-        lines = tail_lines(inst.log, 3000)
-        h, w = scr.getmaxyx()
-        view = max(1, h - 2)
-        top = max(0, len(lines) - view) if follow else max(0, min(top, len(lines) - view))
-        scr.erase()
-        _put(scr, 0, 0, f" log: {inst.name}   q back | arrows/PgUp/PgDn scroll | g top | "
-                        f"G/f follow ({'on' if follow else 'off'})".ljust(w), curses.A_REVERSE)
-        for i, line in enumerate(lines[top:top + view]):
-            _put(scr, 1 + i, 0, line.expandtabs(4))
-        scr.refresh()
-        scr.timeout(500)
-        ch = scr.getch()
-        if ch in (ord("q"), 27):
-            return
-        if ch == curses.KEY_UP:
-            follow, top = False, top - 1
-        elif ch == curses.KEY_DOWN:
-            top += 1
-            follow = top >= len(lines) - view
-        elif ch == curses.KEY_PPAGE:
-            follow, top = False, top - view
-        elif ch == curses.KEY_NPAGE:
-            top += view
-            follow = top >= len(lines) - view
-        elif ch == ord("g"):
-            follow, top = False, 0
-        elif ch in (ord("G"), ord("f")):
-            follow = not follow if ch == ord("f") else True
-
-
-def _draw(scr, ui: UI, insts, colors):
-    green, yellow, red, cyan = colors
-    scr.erase()
-    h, w = scr.getmaxyx()
-    _put(scr, 0, 0, " mocktail-multi ".ljust(w), curses.A_REVERSE)
-    have = cached()
-    if have:
-        newest = list(have)[-1]
-        _put(scr, 1, 1, "AppImages: " + "  ".join(
-            f"{v}{' (newest)' if v == newest else ''}" for v in have), cyan)
-    else:
-        _put(scr, 1, 1, "No AppImage downloaded yet - press f (or n, which fetches one).", yellow)
-
-    nw = min(24, max(8, max((len(i.name) for i in insts), default=8)))
-    _put(scr, 3, 1, f"{'NAME':<{nw}}  {'VERSION':<8}  {'STATUS':<10}  {'PID':>7}  UP",
-         curses.A_BOLD | curses.A_UNDERLINE)
-    if not insts:
-        _put(scr, 5, 1, "No instances yet. Press n to create one.")
-    for row, inst in enumerate(insts):
-        y = 4 + row
-        if y >= h - 3:
-            break
-        label, pid, age = inst.status()
-        up = ""
-        if label != "stopped" and age is not None:
-            up = f"{int(age // 3600)}h{int(age % 3600 // 60):02d}m" if age >= 3600 \
-                else f"{int(age // 60)}m{int(age % 60):02d}s"
-        base = curses.A_REVERSE if row == ui.sel else 0
-        _put(scr, y, 1, f"{inst.name:<{nw}}  {inst.version:<8}  ".ljust(w - 2), base)
-        color = {"running": green, "starting": yellow, "setting up": yellow}.get(label, 0)
-        _put(scr, y, 1 + nw + 2 + 8 + 2, f"{label:<10}", color | base)
-        _put(scr, y, 1 + nw + 2 + 8 + 2 + 12, f"{pid or '-':>7}  {up}", base)
-
-    if ui.job and not ui.job.finished:
-        j = ui.job
-        if j.total:
-            frac = min(1.0, j.done / j.total)
-            bar = "#" * int(frac * 24) + "-" * (24 - int(frac * 24))
-            text = f" {j.label} [{bar}] {int(frac * 100)}%  {human(j.done)}/{human(j.total)}"
-        else:
-            text = f" {j.label} ..." + ("." * (int(time.time() * 3) % 4))
-        _put(scr, h - 2, 0, text, yellow | curses.A_BOLD)
-    elif ui.flash and time.time() < ui.flash_until:
-        _put(scr, h - 2, 0, " " + ui.flash, (red if ui.flash_bad else green) | curses.A_BOLD)
-    hints = (" n new | enter start/stop | s start | x stop | r restart | l log | f fetch | "
-             "u upgrade | d delete | A/X all | q quit")
-    _put(scr, h - 1, 0, hints.ljust(w), curses.A_REVERSE)
-    scr.refresh()
-
-
-def _tui_start(ui, inst):
-    if auto_update_enabled(inst):
-        ui.job = Job(f"starting {inst.name}", lambda p, i=inst: (
-            getattr(start(i, progress=p), "update_note", None) or f"started {i.name}"))
-        return
-    try:
-        start(inst)
-        ui.say(f"starting {inst.name} ...")
-    except Error as e:
-        ui.say(str(e), bad=True)
-
-
-def _tui(scr):
-    os.environ.setdefault("ESCDELAY", "25")
-    try:
-        curses.curs_set(0)
-    except curses.error:
-        pass
-    colors = (0, 0, 0, 0)
-    if curses.has_colors():
-        curses.start_color()
-        curses.use_default_colors()
-        for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW,
-                               curses.COLOR_RED, curses.COLOR_CYAN), 1):
-            curses.init_pair(i, c, -1)
-        colors = tuple(curses.color_pair(i) for i in range(1, 5))
-
-    ui = UI()
-    seen_backend = load_settings().get("graphics_backend")
-    while True:
-        for name, code in reap():
-            inst = Instance(name)
-            if code != 0 and not inst.running():
-                ui.say(f"{name} exited with code {code} - press l to read its log", bad=True, secs=15)
-        settings = load_settings()
-        if settings.get("graphics_backend") != seen_backend:
-            seen_backend = settings.get("graphics_backend")
-            if seen_backend and settings.get("graphics_auto"):
-                ui.say(f"Roblox's graphics test failed with Vulkan - all instances now use "
-                       f"{seen_backend}", secs=20)
-        if ui.job and ui.job.finished:
-            if ui.job.error:
-                ui.say(ui.job.error.splitlines()[0], bad=True, secs=12)
-            else:
-                ui.say(ui.job.result or "done")
-            ui.job = None
-
-        insts = list_instances()
-        ui.sel = max(0, min(ui.sel, len(insts) - 1))
-        _draw(scr, ui, insts, colors)
-        scr.timeout(120 if ui.job else 1000)
-        ch = scr.getch()
-        if ch == -1 or ch == curses.KEY_RESIZE or ui.job:
-            continue
-
-        key = chr(ch) if 0 <= ch < 256 else ""
-        cur = insts[ui.sel] if insts else None
-        if key == "q":
-            break
-        elif ch == curses.KEY_DOWN or key == "j":
-            ui.sel = min(len(insts) - 1, ui.sel + 1)
-        elif ch == curses.KEY_UP or key == "k":
-            ui.sel = max(0, ui.sel - 1)
-        elif ch == curses.KEY_HOME or key == "g":
-            ui.sel = 0
-        elif ch == curses.KEY_END or key == "G":
-            ui.sel = max(0, len(insts) - 1)
-        elif key == "n":
-            name = _prompt(scr, "new instance name")
-            if not name:
-                continue
-            if not NAME_RE.match(name):
-                ui.say("bad name (letters, digits, . _ -; max 32)", bad=True)
-                continue
-            if Instance(name).exists():
-                ui.say(f"'{name}' already exists", bad=True)
-                continue
-            seed = None
-            donors = [i for i in insts if i.has_payload() and not i.running()]
-            if donors and _confirm(scr, f"copy the Roblox payload from '{donors[0].name}' "
-                                        f"(skips a big download, best-effort)?"):
-                seed = donors[0].name
-            ui.job = Job(f"creating {name}", lambda p, n=name, s=seed: (
-                create_instance(n, seed=s, progress=p) and f"created {n}"))
-        elif key == "f":
-            ver = _prompt(scr, "AppImage version to download (tag, or 'latest')", DEFAULT_VERSION)
-            if ver is None:
-                continue
-            ver = ver or DEFAULT_VERSION
-
-            def do_fetch(p, v=ver):
-                got, _path, sha = fetch(None if v == "latest" else v, latest=(v == "latest"),
-                                        progress=p)
-                return f"downloaded Mocktail {got}" if sha else f"Mocktail {got} already cached"
-            ui.job = Job(f"downloading {ver}", do_fetch)
-        elif key == "A":
-            todo = [i for i in insts if not i.running()]
-
-            def start_all(_p, items=todo):
-                for i in items:
-                    start(i)
-                    time.sleep(1.0)
-                return f"started {len(items)} instance(s)"
-            if todo:
-                ui.job = Job("starting all", start_all)
-        elif key == "X":
-            todo = [i for i in insts if i.running()]
-            if todo:
-                ui.job = Job("stopping all", lambda p, items=todo: (
-                    [stop(i) for i in items], f"stopped {len(items)} instance(s)")[1])
-        elif cur is None:
-            continue
-        elif ch in (10, 13, curses.KEY_ENTER):
-            if cur.running():
-                ui.job = Job(f"stopping {cur.name}", lambda p, i=cur: stop(i) and f"stopped {i.name}")
-            else:
-                _tui_start(ui, cur)
-        elif key == "s":
-            _tui_start(ui, cur)
-        elif key == "x":
-            if cur.running():
-                ui.job = Job(f"stopping {cur.name}", lambda p, i=cur: stop(i) and f"stopped {i.name}")
-            else:
-                ui.say(f"{cur.name} is not running")
-        elif key == "r":
-            def restart(_p, i=cur):
-                stop(i)
-                start(i)
-                return f"restarted {i.name}"
-            ui.job = Job(f"restarting {cur.name}", restart)
-        elif key == "l":
-            _view_log(scr, cur)
-        elif key == "u":
-            newest = newest_cached()
-            if cur.running():
-                ui.say("stop it first", bad=True)
-            elif newest is None or newest == cur.version:
-                ui.say(f"{cur.name} already has the newest downloaded AppImage "
-                       f"({cur.version}); press f to fetch another version")
-            else:
-                ui.job = Job(f"upgrading {cur.name}", lambda p, i=cur, v=newest: (
-                    upgrade_instance(i, version=v, progress=p) and f"{i.name} -> {v}"))
-        elif key == "d":
-            if cur.running():
-                ui.say("stop it first", bad=True)
-            elif _confirm(scr, f"delete '{cur.name}' and its login session/data?"):
-                ui.job = Job(f"deleting {cur.name}", lambda p, i=cur: (
-                    rmtree_force(i.dir), f"removed {i.name}")[1])
-
-
-def cmd_tui(_args=None):
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise Error("the TUI needs a terminal; use `list`, `start`, `stop`, ... instead")
-    curses.wrapper(_tui)
-    running = [i.name for i in list_instances() if i.running()]
-    if running:
-        print(f"still running (detached): {', '.join(running)}   -> `{os.path.basename(sys.argv[0])} stop --all` to close them")
-
-
 # ------------------------------------------------------------------------ GUI (GTK 3)
 
 def _fmt_age(age) -> str:
@@ -2171,11 +1836,10 @@ def build_parser():
     p = argparse.ArgumentParser(
         prog="mocktail-multi",
         description="Run several Mocktail (Roblox on Linux) instances side by side. "
-                    "With no command, opens the GUI (or the TUI without a display).")
+                    "With no command, opens the GUI (or lists instances without a display).")
     sub = p.add_subparsers(dest="cmd", metavar="<command>")
 
     sub.add_parser("gui", help="graphical interface (GTK 3) - default when a display is available")
-    sub.add_parser("tui", help="interactive terminal UI")
     sub.add_parser("desktop-entry", help="install a launcher entry for the GUI in your app menu")
 
     s = sub.add_parser("fetch", help=f"download a Mocktail AppImage (default {DEFAULT_VERSION})")
@@ -2227,10 +1891,10 @@ def build_parser():
 
 
 COMMANDS = {
-    "gui": cmd_gui, "desktop-entry": cmd_desktop, "tui": cmd_tui, "fetch": cmd_fetch, "new": cmd_new, "add": cmd_new,
-    "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart, "upgrade": cmd_upgrade,
-    "list": cmd_list, "ls": cmd_list, "rm": cmd_rm, "delete": cmd_rm,
-    "logs": cmd_logs, "path": cmd_path, "graphics": cmd_graphics,
+    "gui": cmd_gui, "desktop-entry": cmd_desktop, "fetch": cmd_fetch, "new": cmd_new,
+    "add": cmd_new, "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart,
+    "upgrade": cmd_upgrade, "list": cmd_list, "ls": cmd_list, "rm": cmd_rm,
+    "delete": cmd_rm, "logs": cmd_logs, "path": cmd_path, "graphics": cmd_graphics,
     "auto-update": cmd_autoupdate,
 }
 
@@ -2240,7 +1904,7 @@ def _default_command() -> str:
     if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
             and importlib.util.find_spec("gi") is not None:
         return "gui"
-    return "tui" if sys.stdin.isatty() and sys.stdout.isatty() else "list"
+    return "list"
 
 
 def main(argv=None) -> int:
