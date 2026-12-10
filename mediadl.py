@@ -2,16 +2,15 @@
 """
 mediadl.py — Unified media downloader
 
-Features restored:
 - spotify + yt subcommands
-- multiple URLs per invocation
-- batch files
+- multiple URLs per invocation, batch files, de-duplication
 - dry-run
-- archive + metadata history
-- safe Ctrl+C
-- per-playlist subfolders
-- playlist index prefixes (01 - title)
-- folder structure: Artist/Album or Channel/Date
+- archive (yt-dlp) + metadata history
+- safe Ctrl+C (first press stops gracefully, second forces exit)
+- per-playlist subfolders with index prefixes (01 - title)
+- folder structure: Artist/Album or Channel/Date (Channel/Playlist for playlists)
+- smart retries: permanent errors (private/removed videos) are never retried,
+  and a finished playlist with skipped entries counts as success
 """
 
 from __future__ import annotations
@@ -33,15 +32,16 @@ from typing import Any, Dict, List, Optional, Set
 # ────────────────────────────── Constants ──────────────────────────────
 
 PROG_NAME = "mediadl.py"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 XDG_CONFIG_HOME = Path.home() / ".config"
 XDG_DATA_HOME = Path.home() / ".local" / "share"
 
+# Directory names kept as-is so existing configs/archives keep working.
 CONFIG_DIR = XDG_CONFIG_HOME / PROG_NAME
 DATA_DIR = XDG_DATA_HOME / PROG_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
-ARCHIVE_FILE = DATA_DIR / "archive.txt"
+ARCHIVE_FILE = DATA_DIR / "archive.txt"  # yt-dlp --download-archive only
 METADATA_DB = DATA_DIR / "downloads.json"
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
@@ -64,6 +64,31 @@ QUALITY_PRESETS = {
     "worst": "worstvideo*+worstaudio/worst",
 }
 
+# yt-dlp prints this when it reaches the end of a playlist, even if it
+# skipped entries and is going to exit with code 1.
+PLAYLIST_DONE_MARKER = "[download] Finished downloading playlist:"
+
+# yt-dlp error text that will never succeed on retry. Matched case-insensitively.
+PERMANENT_ERROR_PATTERNS = (
+    "private video",
+    "video unavailable",
+    "this video is unavailable",
+    "this video is not available",
+    "no longer available",
+    "has been removed",
+    "has been terminated",
+    "account associated with this video",
+    "members-only",
+    "join this channel",
+    "not available in your country",
+    "who has blocked it",
+    "copyright",
+    "confirm your age",
+    "age-restricted",
+    "this live event will begin",
+    "premieres in",
+)
+
 logger = logging.getLogger(PROG_NAME)
 
 # ────────────────────────────── Exceptions ──────────────────────────────
@@ -75,6 +100,14 @@ class DependencyError(RuntimeError):
 
 class ConfigError(RuntimeError):
     """Invalid configuration."""
+
+
+class Cancelled(RuntimeError):
+    """Raised when the user requested a stop."""
+
+
+class PermanentDownloadError(RuntimeError):
+    """The download failed in a way that retrying cannot fix."""
 
 
 # ────────────────────────────── Data Models ──────────────────────────────
@@ -100,12 +133,15 @@ class Config:
     default_video_dir: Path = Path.home() / "Videos"
     default_workers: int = 4
 
-    spotify_template: str = (
-        "%(artist)s/%(album)s/%(track_number)02d - %(title)s.%(ext)s"
-    )
-    # Fixed template: use proper yt-dlp syntax
+    # spotdl uses {placeholders}, not yt-dlp style %(...)s
+    spotify_template: str = "{artist}/{album}/{track-number} - {title}.{output-ext}"
+    # yt-dlp templates
     yt_template: str = (
-        "%(uploader,channel)s/%(upload_date>%Y-%m-%d)s/" "%(title)s [%(id)s].%(ext)s"
+        "%(uploader,channel)s/%(upload_date>%Y-%m-%d)s/%(title)s [%(id)s].%(ext)s"
+    )
+    yt_playlist_template: str = (
+        "%(uploader,channel)s/%(playlist_title)s/"
+        "%(playlist_index)02d - %(title)s [%(id)s].%(ext)s"
     )
 
     embed_thumbnails: bool = True
@@ -127,16 +163,10 @@ class Config:
             current = getattr(cfg, k)
             try:
                 if isinstance(current, Path):
-                    val = Path(v)
+                    val = Path(v).expanduser()
                 elif isinstance(current, bool):
-                    # NOTE: plain bool(v) on a *string* is a classic footgun
-                    # - bool("false") is True in Python, since any non-empty
-                    # string is truthy. Proper JSON (`"embed_thumbnails":
-                    # false`, unquoted) already parses to a native Python
-                    # bool via json.load and is unaffected; this only
-                    # matters if someone hand-edits the config with a
-                    # quoted "false"/"true" string, which is an easy mistake
-                    # coming from shell/ini-style config files.
+                    # bool("false") is True in Python, so parse strings by hand
+                    # in case someone hand-edits the config with quoted values.
                     if isinstance(v, str):
                         val = v.strip().lower() in ("1", "true", "yes", "on")
                     else:
@@ -178,6 +208,29 @@ class DownloadTask:
     options: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class RunResult:
+    """Outcome of a single subprocess run."""
+
+    returncode: int
+    errors: List[str]
+    playlist_finished: bool
+
+
+# ────────────────────────────── Helpers ──────────────────────────────
+
+
+def is_permanent_error(line: str) -> bool:
+    """True if a yt-dlp ERROR line describes something retrying can't fix."""
+    low = line.lower()
+    return any(p in low for p in PERMANENT_ERROR_PATTERNS)
+
+
+def looks_like_playlist(url: str) -> bool:
+    """True for pure playlist URLs (youtube.com/playlist?list=...)."""
+    return "/playlist?" in url or url.rstrip("/").endswith("/playlist")
+
+
 # ────────────────────────────── Downloader ──────────────────────────────
 
 
@@ -189,27 +242,26 @@ class MediaDownloader:
         self.dry_run = dry_run
         self.verbose = verbose
         self.stop_event = threading.Event()
-        self.archive: Set[str] = set()
-        self._load_archive()
+        self._procs: Set[subprocess.Popen] = set()
+        self._procs_lock = threading.Lock()
+
+    # ───── Stop handling ─────
+
+    def request_stop(self) -> None:
+        """Signal all workers to stop and terminate running subprocesses."""
+        self.stop_event.set()
+        with self._procs_lock:
+            for proc in list(self._procs):
+                if proc.poll() is None:
+                    proc.terminate()
+
+    def _check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise Cancelled("Cancelled (stop requested)")
 
     # ───── Utility ─────
 
-    def _load_archive(self) -> None:
-        """Load archive of previously downloaded items."""
-        if ARCHIVE_FILE.exists():
-            with open(ARCHIVE_FILE, "r", encoding="utf-8") as f:
-                self.archive = {line.strip() for line in f if line.strip()}
-
-    def _save_archive(self, identifier: str) -> None:
-        """Save identifier to archive."""
-        if identifier in self.archive:
-            return
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with open(ARCHIVE_FILE, "a", encoding="utf-8") as f:
-            f.write(identifier + "\n")
-        self.archive.add(identifier)
-
-    def _record_metadata(self, task: "DownloadTask") -> None:
+    def _record_metadata(self, task: DownloadTask) -> None:
         """Append a completed-download record to the metadata DB."""
         record = DownloadMetadata(
             url=task.url,
@@ -228,8 +280,11 @@ class MediaDownloader:
             except (json.JSONDecodeError, OSError):
                 logger.warning("Could not read %s, starting fresh", METADATA_DB)
         history.append(record.__dict__)
-        with open(METADATA_DB, "w", encoding="utf-8") as f:
+        # Write to a temp file then rename so a crash can't corrupt the history.
+        tmp = METADATA_DB.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
+        tmp.replace(METADATA_DB)
 
     @staticmethod
     def _ensure_tool(name: str) -> None:
@@ -237,68 +292,133 @@ class MediaDownloader:
         if not shutil.which(name):
             raise DependencyError(f"Required tool '{name}' not found")
 
-    def _run_with_retry(self, cmd: List[str], max_retries: int = 0) -> None:
-        """Run command with retry logic."""
-        if max_retries == 0:
-            max_retries = self.config.max_retries
+    # ───── Subprocess execution ─────
 
-        # NOTE: 0 doubles as "use the configured default" above. If the
-        # user's *configured* max_retries is also legitimately 0 (a
-        # reasonable setting meaning "just try once, don't retry"), the two
-        # meanings collide: max_retries stays 0, `range(0)` never executes
-        # the loop body, and the download silently never runs at all - no
-        # exception is raised, so the task gets reported as "Completed" and
-        # written to the metadata DB despite nothing having been
-        # downloaded. Always allow at least one real attempt.
-        max_retries = max(1, max_retries)
+    def _run_once(self, cmd: List[str]) -> RunResult:
+        """Run a command once, streaming its output live."""
+        if self.verbose:
+            logger.info("Running: %s", " ".join(cmd))
 
-        for attempt in range(max_retries):
-            if self.stop_event.is_set():
-                raise RuntimeError("Cancelled (stop requested)")
+        errors: List[str] = []
+        playlist_finished = False
 
-            try:
-                if self.verbose:
-                    logger.info("Running: %s", " ".join(cmd))
+        proc = subprocess.Popen(  # pylint: disable=consider-using-with
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        with self._procs_lock:
+            self._procs.add(proc)
+        try:
+            if self.stop_event.is_set():  # stop arrived between checks
+                proc.terminate()
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                if line.startswith("ERROR:"):
+                    errors.append(line.strip())
+                elif PLAYLIST_DONE_MARKER in line:
+                    playlist_finished = True
+            proc.wait()
+        finally:
+            with self._procs_lock:
+                self._procs.discard(proc)
 
-                subprocess.run(cmd, check=True)
+        return RunResult(proc.returncode, errors, playlist_finished)
+
+    def _run_with_retry(
+        self,
+        cmd: List[str],
+        max_retries: int = 0,
+        allow_partial_playlist: bool = False,
+    ) -> None:
+        """Run a command with retries.
+
+        - Exit code 0 -> success.
+        - Playlist that ran to the end where every error is permanent
+          (private / removed / blocked videos) -> success, entries skipped.
+        - Single download whose errors are all permanent -> fail immediately.
+        - Anything else -> retry. Re-running a playlist is cheap because
+          already-downloaded items are skipped (archive / --no-overwrites).
+        """
+        max_retries = max(1, max_retries or self.config.max_retries)
+
+        for attempt in range(1, max_retries + 1):
+            self._check_stop()
+            result = self._run_once(cmd)
+            if result.returncode == 0:
                 return
-            except subprocess.CalledProcessError:
-                if self.stop_event.is_set():
-                    raise RuntimeError("Cancelled (stop requested)") from None
-                if attempt < max_retries - 1:
+            self._check_stop()
+
+            permanent = [e for e in result.errors if is_permanent_error(e)]
+            transient = [e for e in result.errors if not is_permanent_error(e)]
+
+            if allow_partial_playlist and result.playlist_finished:
+                if not transient:
                     logger.warning(
-                        "Download failed (attempt %d/%d), retrying in %ds...",
-                        attempt + 1,
-                        max_retries,
-                        self.config.retry_delay,
+                        "Playlist completed; %d unavailable entr%s skipped.",
+                        len(permanent),
+                        "y" if len(permanent) == 1 else "ies",
                     )
-                    time.sleep(self.config.retry_delay)
-                else:
-                    logger.error("Download failed after %d attempts", max_retries)
-                    raise
+                    return
+                if attempt == max_retries:
+                    logger.warning(
+                        "Playlist finished but %d entr%s still failing after "
+                        "%d attempts; skipped. Re-run later to retry them.",
+                        len(transient),
+                        "y" if len(transient) == 1 else "ies",
+                        max_retries,
+                    )
+                    for err in transient:
+                        logger.warning("  %s", err)
+                    return
+            elif result.errors and not transient:
+                # Not a playlist: nothing to gain from retrying.
+                raise PermanentDownloadError(permanent[0])
+
+            if attempt < max_retries:
+                logger.warning(
+                    "Download failed (attempt %d/%d), retrying in %ds...",
+                    attempt,
+                    max_retries,
+                    self.config.retry_delay,
+                )
+                # Interruptible sleep: returns early if a stop is requested.
+                self.stop_event.wait(self.config.retry_delay)
+            else:
+                logger.error("Download failed after %d attempts", max_retries)
+                raise subprocess.CalledProcessError(result.returncode, cmd)
 
     # ───── Spotify ─────
 
     def download_spotify(self, task: DownloadTask) -> None:
         """Download from Spotify using spotdl."""
-        self._ensure_tool(REQUIRED_TOOLS["spotify"])
+        if not self.dry_run:
+            self._ensure_tool(REQUIRED_TOOLS["spotify"])
 
-        template = str(task.output_dir / self.config.spotify_template)
+        template_str = self.config.spotify_template
+        if "%(" in template_str:
+            # Old yt-dlp style template (from an earlier version's config).
+            default = Config().spotify_template
+            logger.warning(
+                "spotify_template uses yt-dlp syntax, which spotdl ignores; "
+                "using %r instead. Update your config.",
+                default,
+            )
+            template_str = default
 
+        # spotdl skips files that already exist by default, so no archive needed.
         cmd = [
             "spotdl",
             "download",
+            task.url,
             "--output",
-            template,
+            str(task.output_dir / template_str),
         ]
-
-        if self.config.embed_thumbnails:
-            cmd.append("--embed-metadata")
-
-        if self.config.use_archive:
-            cmd.extend(["--save-file", str(ARCHIVE_FILE)])
-
-        cmd.append(task.url)
 
         if self.dry_run:
             print("[DRY-RUN]", " ".join(cmd))
@@ -310,61 +430,36 @@ class MediaDownloader:
 
     def download_yt(self, task: DownloadTask) -> None:
         """Download from YouTube using yt-dlp."""
-        self._ensure_tool(REQUIRED_TOOLS["yt"])
+        if not self.dry_run:
+            self._ensure_tool(REQUIRED_TOOLS["yt"])
 
         audio_only = task.options.get("audio_only", False)
         playlist = task.options.get("playlist", False)
+        quality = task.options.get("quality", "best")
 
-        # Ensure archive directory exists if using archive
-        if self.config.use_archive:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            ARCHIVE_FILE.touch(exist_ok=True)
-
-        template = str(task.output_dir / self.config.yt_template)
+        template = str(
+            task.output_dir
+            / (
+                self.config.yt_playlist_template
+                if playlist
+                else self.config.yt_template
+            )
+        )
 
         cmd = [
             "yt-dlp",
             "--no-overwrites",
             "--continue",
             "--newline",
-            "--no-warnings",
+            "--ignore-errors",
             "-o",
             template,
+            "--yes-playlist" if playlist else "--no-playlist",
+            "--embed-metadata",
         ]
 
-        # Better playlist handling
-        if playlist:
-            cmd.extend(
-                [
-                    "--yes-playlist",
-                    "--playlist-start",
-                    "1",
-                ]
-            )
-        else:
-            cmd.append("--no-playlist")
-
         if self.config.embed_thumbnails:
-            cmd.extend(
-                [
-                    "--embed-thumbnail",
-                    "--convert-thumbnails",
-                    "jpg",
-                ]
-            )
-
-        # Better metadata embedding
-        cmd.extend(
-            [
-                "--embed-metadata",
-                "--parse-metadata",
-                "%(title)s:%(meta_title)s",
-                "--parse-metadata",
-                "%(uploader)s:%(meta_artist)s",
-            ]
-        )
-
-        quality = task.options.get("quality", "best")
+            cmd.extend(["--embed-thumbnail", "--convert-thumbnails", "jpg"])
 
         if audio_only:
             if quality != "best":
@@ -378,26 +473,27 @@ class MediaDownloader:
                     "mp3",
                     "--audio-quality",
                     "0",
-                    "--embed-thumbnail",
+                    "--parse-metadata",
+                    "%(uploader)s:%(meta_artist)s",
                 ]
             )
         else:
-            # Resolve preset name to a yt-dlp format string, or pass through
-            # a raw format string the user supplied directly.
-            fmt = QUALITY_PRESETS.get(quality, quality)
+            # Resolve preset name to a format string, or pass a raw one through.
             cmd.extend(
                 [
                     "-f",
-                    fmt,
+                    QUALITY_PRESETS.get(quality, quality),
                     "--merge-output-format",
                     "mp4",
                 ]
             )
 
         if self.config.use_archive:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            ARCHIVE_FILE.touch(exist_ok=True)
             cmd.extend(["--download-archive", str(ARCHIVE_FILE)])
 
-        # Add cookies support for restricted content
+        # Cookies support for restricted content
         cookies_file = CONFIG_DIR / "cookies.txt"
         if cookies_file.exists():
             cmd.extend(["--cookies", str(cookies_file)])
@@ -408,16 +504,25 @@ class MediaDownloader:
             print("[DRY-RUN]", " ".join(cmd))
             return
 
-        self._run_with_retry(cmd)
+        self._run_with_retry(cmd, allow_partial_playlist=playlist)
 
     # ───── Batch Processor ─────
 
-    def process(self, tasks: List[DownloadTask], workers: int) -> None:
-        """Process download tasks with thread pool."""
+    def _run_task(self, task: DownloadTask) -> None:
+        """Worker entry point (checks for stop before starting)."""
+        self._check_stop()
+        if task.task_type == "spotify":
+            self.download_spotify(task)
+        else:
+            self.download_yt(task)
+
+    def process(self, tasks: List[DownloadTask], workers: int) -> int:
+        """Process download tasks with a thread pool. Returns the failure count."""
         if not tasks:
             logger.warning("No tasks to process")
-            return
+            return 0
 
+        workers = max(1, workers)
         logger.info("Processing %d task(s) with %d worker(s)", len(tasks), workers)
 
         if workers > 1 and any(t.task_type == "spotify" for t in tasks):
@@ -428,37 +533,33 @@ class MediaDownloader:
                 workers,
             )
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {}
-            for task in tasks:
-                if self.stop_event.is_set():
-                    break
-                fn = (
-                    self.download_spotify
-                    if task.task_type == "spotify"
-                    else self.download_yt
-                )
-                future = pool.submit(fn, task)
-                futures[future] = task
+        completed = failed = cancelled = 0
 
-            completed = 0
-            failed = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(self._run_task, t): t for t in tasks}
             for future in as_completed(futures):
-                if self.stop_event.is_set():
-                    logger.info("Stop requested, cancelling remaining tasks...")
-                    break
+                task = futures[future]
                 try:
                     future.result()
+                except Cancelled:
+                    cancelled += 1
+                except PermanentDownloadError as exc:
+                    failed += 1
+                    logger.error("Failed (not retryable): %s - %s", task.url, exc)
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    failed += 1
+                    logger.error("Failed: %s - %s", task.url, exc)
+                else:
                     completed += 1
-                    task = futures[future]
                     logger.info("Completed: %s", task.url)
                     if not self.dry_run:
                         self._record_metadata(task)
-                except Exception as exc:  # pylint: disable=broad-exception-caught
-                    failed += 1
-                    logger.error("Failed: %s - %s", futures[future].url, exc)
 
-        logger.info("Done: %d succeeded, %d failed", completed, failed)
+        summary = f"Done: {completed} succeeded, {failed} failed"
+        if cancelled:
+            summary += f", {cancelled} cancelled"
+        logger.info(summary)
+        return failed
 
 
 # ────────────────────────────── CLI ──────────────────────────────
@@ -498,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-p",
         "--playlist",
         action="store_true",
-        help="Download entire playlist",
+        help="Download entire playlist (auto-enabled for /playlist URLs)",
     )
     yt_parser.add_argument(
         "-q",
@@ -530,10 +631,22 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_parser.add_argument(
         "--init",
         action="store_true",
-        help="Initialize default configuration",
+        help="Write the default configuration file",
     )
 
     return parser
+
+
+def collect_urls(args: argparse.Namespace) -> List[str]:
+    """Gather URLs from the command line and batch file, de-duplicated in order."""
+    urls = list(args.urls or [])
+    if getattr(args, "batch", None):
+        with open(args.batch, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    urls.append(line)
+    return list(dict.fromkeys(urls))
 
 
 # ────────────────────────────── Main ──────────────────────────────
@@ -549,50 +662,58 @@ def main(argv: Optional[List[str]] = None) -> int:
         datefmt=DATE_FORMAT,
     )
 
-    config = Config.load()
+    try:
+        config = Config.load()
+    except (ConfigError, json.JSONDecodeError) as exc:
+        logger.error("Could not load config: %s", exc)
+        return 1
 
     if args.command == "config":
-        if args.show:
-            print(json.dumps(config.__dict__, indent=2, default=str))
-            return 0
         if args.init:
             config.save()
             logger.info("Configuration saved to %s", CONFIG_FILE)
             return 0
+        # --show, or no flag at all
+        print(json.dumps(config.__dict__, indent=2, default=str))
         return 0
 
-    downloader = MediaDownloader(
-        config, dry_run=getattr(args, "dry_run", False), verbose=args.verbose
-    )
+    dry_run = getattr(args, "dry_run", False)
+    downloader = MediaDownloader(config, dry_run=dry_run, verbose=args.verbose)
 
     def sigint_handler(_signum: int, _frame: Any) -> None:
-        """Handle SIGINT (Ctrl+C)."""
-        logger.warning("Ctrl+C received, stopping…")
-        downloader.stop_event.set()
+        """First Ctrl+C stops gracefully; second one aborts immediately."""
+        if downloader.stop_event.is_set():
+            raise KeyboardInterrupt
+        logger.warning("Ctrl+C received, stopping… (press again to force quit)")
+        downloader.request_stop()
 
     signal.signal(signal.SIGINT, sigint_handler)
 
     # Collect URLs
-    urls = list(args.urls or [])
-    if hasattr(args, "batch") and args.batch:
-        try:
-            with open(args.batch, "r", encoding="utf-8") as f:
-                batch_urls = [
-                    line.strip()
-                    for line in f
-                    if line.strip() and not line.strip().startswith("#")
-                ]
-                urls.extend(batch_urls)
-        except FileNotFoundError:
-            logger.error("Batch file not found: %s", args.batch)
-            return 1
+    try:
+        urls = collect_urls(args)
+    except FileNotFoundError:
+        logger.error("Batch file not found: %s", args.batch)
+        return 1
 
     if not urls:
         logger.error("No URLs provided")
         return 1
 
+    # Fail fast on missing tools
+    if not dry_run or getattr(args, "list_formats", False):
+        try:
+            MediaDownloader._ensure_tool(REQUIRED_TOOLS[args.command])
+        except DependencyError as exc:
+            logger.error("%s", exc)
+            return 1
+    if args.command == "yt" and not shutil.which("ffmpeg"):
+        logger.warning(
+            "ffmpeg not found: merging, audio extraction and thumbnail "
+            "embedding will fail"
+        )
+
     if args.command == "yt" and getattr(args, "list_formats", False):
-        MediaDownloader._ensure_tool(REQUIRED_TOOLS["yt"])
         for url in urls:
             print(f"\n=== {url} ===")
             subprocess.run(["yt-dlp", "-F", url], check=False)
@@ -603,8 +724,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     for url in urls:
         opts: Dict[str, Any] = {}
         if args.command == "yt":
+            playlist = args.playlist or looks_like_playlist(url)
+            if playlist and not args.playlist:
+                logger.info("Playlist URL detected, enabling playlist mode: %s", url)
             opts["audio_only"] = args.audio_only
-            opts["playlist"] = args.playlist
+            opts["playlist"] = playlist
             opts["quality"] = args.quality
 
         is_music = args.command == "spotify" or (
@@ -615,14 +739,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             DownloadTask(url=url, task_type=args.command, output_dir=out, options=opts)
         )
 
-    # Determine worker count
     workers = getattr(args, "workers", None) or config.default_workers
 
-    # Process
     try:
-        downloader.process(tasks, workers)
-        return 0
+        failed = downloader.process(tasks, workers)
+        if downloader.stop_event.is_set():
+            return 130
+        return 1 if failed else 0
     except KeyboardInterrupt:
+        downloader.request_stop()
         logger.info("Interrupted by user")
         return 130
     except Exception as exc:  # pylint: disable=broad-exception-caught
