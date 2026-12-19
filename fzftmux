@@ -100,7 +100,7 @@ function create_tmux_session() {
 
     # 1. Create the session and run nvim IMMEDIATELY as the process
     # Syntax: tmux new-session -d -s [name] -c [dir] -n [window_name] "[command]"
-    tmux new-session -d -s "$session_name" -c "$project_path" -n "nvim" "nvim -c :Lf"
+    tmux new-session -d -s "$session_name" -c "$project_path" -n "nvim" "nvim -c :Yazi"
 
     # 2. Create the second window (this will still be a normal shell)
     # NOTE: targeting by numeric index (":2"/":1") assumes tmux's
