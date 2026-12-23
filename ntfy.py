@@ -27,6 +27,7 @@ TOPICS = [
     "forgejo",
     "media-vault",
     "pi-hole",
+    "mcserver",
 ]
 
 # Notify backend: "auto" | "notify-send" | "wall" | "print"
