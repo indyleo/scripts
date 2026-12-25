@@ -1,32 +1,101 @@
-#!/bin/env bash
+#!/usr/bin/env bash
+# Low-latency viewer for MACROSILICON HDMI capture cards.
+# Usage: [RES=1920x1080] [FPS=60] [FMT=auto|mjpeg|yuyv422] capture_card [extra mpv args]
+set -euo pipefail
 
-# --- Detection ---
-VIDEO_DEV=$(v4l2-ctl --list-devices 2>/dev/null | awk '/usb|UVC|HDMI|Capture/{getline; print $1; exit}')
-AUDIO_SRC="alsa_input.usb-MACROSILICON_USB3.0_Capture_20210621-02.analog-stereo"
+# --- Config (override from the environment) ---
+RES="${RES:-1280x720}"
+FPS="${FPS:-60}"
+FMT="${FMT:-auto}"                        # auto = YUYV if offered at RES/FPS, else MJPEG
+SINK_LATENCY_MS="${SINK_LATENCY_MS:-10}"  # raise to 20+ if audio crackles
 
-echo "🏎️  1280x720 @ 60 FPS Mode"
-echo "🔊 Activating Audio Loopback..."
+function die() { echo " $*" >&2; exit 1; }
 
-# Start the PipeWire loopback in the background
-# This forces the capture card audio to your speakers
-LOOPBACK_ID=$(pactl load-module module-loopback source="$AUDIO_SRC" sink="@DEFAULT_SINK@" latency_msec=1)
+for cmd in mpv pactl; do
+    command -v "$cmd" >/dev/null || die "Missing dependency: $cmd"
+done
 
-# Function to clean up the loopback when you quit
-cleanup() {
-    echo "🛑 Cleaning up audio loopback..."
-    pactl unload-module "$LOOPBACK_ID"
-    exit
+# --- Single instance ---
+if command -v flock >/dev/null; then
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/capture-viewer-$UID.lock"
+    flock -n 9 || die "Already running"
+fi
+
+# --- Video device (prefer stable by-id symlink) ---
+VIDEO_DEV=""
+for d in /dev/v4l/by-id/*MACROSILICON*-video-index0; do
+    if [ -e "$d" ]; then VIDEO_DEV="$d"; break; fi
+done
+if [ -z "$VIDEO_DEV" ] && command -v v4l2-ctl >/dev/null; then
+    # awk reads all input (no early exit), so pipefail never sees SIGPIPE
+    VIDEO_DEV=$(v4l2-ctl --list-devices 2>/dev/null | awk '
+        /^[^ \t]/ { found = /MACROSILICON|USB3.0 Capture/ }
+        found && !done && /\/dev\/video/ { sub(/^[ \t]+/, ""); print; done=1 }
+    ') || true
+fi
+[ -n "$VIDEO_DEV" ] || die "No MACROSILICON capture device found"
+[ -r "$VIDEO_DEV" ] && [ -w "$VIDEO_DEV" ] || die "No permission for $VIDEO_DEV (add yourself to the 'video' group)"
+
+# --- Pixel format ---
+if [ "$FMT" = "auto" ]; then
+    FMT="mjpeg"
+    if command -v v4l2-ctl >/dev/null &&
+    v4l2-ctl -d "$VIDEO_DEV" --list-formats-ext 2>/dev/null | awk -v res="$RES" -v fps="$FPS" '
+           /\[[0-9]+\]:/ { yuyv = /YUYV/ }
+           /Size:/       { size = ($NF == res) }
+           yuyv && size && index($0, "(" fps ".000 fps)") { ok=1 }
+           END { exit !ok }'
+    then
+        FMT="yuyv422"
+    fi
+fi
+
+# --- Audio source ---
+SOURCES=$(pactl list short sources) || die "Cannot reach PulseAudio/PipeWire"
+AUDIO_SRC=$(awk '$2 ~ /^alsa_input\..*MACROSILICON/ && !n++ {print $2}' <<<"$SOURCES")
+[ -n "$AUDIO_SRC" ] || die "No MACROSILICON audio source found"
+
+# --- Remove loopbacks left behind by a crash or kill -9 ---
+pactl list short modules |
+awk -F'\t' -v s="source=$AUDIO_SRC " '$2 == "module-loopback" && index($3 " ", s) {print $1}' |
+while read -r id; do pactl unload-module "$id" || true; done
+
+# --- Cleanup (registered before anything needs cleaning) ---
+LOOPBACK_ID=""
+MPV_PID=""
+function cleanup() {
+    if [ -n "$MPV_PID" ]; then kill "$MPV_PID" 2>/dev/null || true; fi
+    if [ -n "$LOOPBACK_ID" ]; then pactl unload-module "$LOOPBACK_ID" 2>/dev/null || true; fi
 }
-trap cleanup SIGINT SIGTERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Launch MPV for Video (we don't need --audio-file now because Loopback handles it)
-mpv av://v4l2:"$VIDEO_DEV" \
+echo " Video: $VIDEO_DEV"
+echo "󰓃 Audio: $AUDIO_SRC"
+echo "󰓄  ${RES} @ ${FPS} FPS (${FMT})"
+
+# --- Audio loopback (no sink= means the default output) ---
+LOOPBACK_ID=$(pactl load-module module-loopback \
+    source="$AUDIO_SRC" latency_msec="$SINK_LATENCY_MS" source_dont_move=true) ||
+die "Could not start audio loopback"
+
+# --- Video ---
+# <&0 keeps terminal keys working in a background job
+mpv "av://v4l2:${VIDEO_DEV}" \
     --no-audio \
     --profile=low-latency \
     --untimed \
     --cache=no \
-    --demuxer-lavf-o=video_size=1280x720,framerate=60,input_format=mjpeg,fflags=nobuffer \
-    --title="720p 60FPS Low Latency"
+    --force-window=immediate \
+    --no-osc \
+    --demuxer-lavf-o="video_size=${RES},framerate=${FPS},input_format=${FMT},fflags=+nobuffer" \
+    --title="${RES} @ ${FPS}FPS Low Latency" \
+    "$@" <&0 &
+MPV_PID=$!
 
-# When MPV closes, trigger cleanup
-cleanup
+status=0
+wait "$MPV_PID" || status=$?
+MPV_PID=""
+exit "$status"
