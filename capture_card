@@ -89,6 +89,7 @@ mpv "av://v4l2:${VIDEO_DEV}" \
     --untimed \
     --cache=no \
     --force-window=immediate \
+    --target-colorspace-hint=no \
     --no-osc \
     --demuxer-lavf-o="video_size=${RES},framerate=${FPS},input_format=${FMT},fflags=+nobuffer" \
     --title="${RES} @ ${FPS}FPS Low Latency" \
